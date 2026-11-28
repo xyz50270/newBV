@@ -2019,9 +2019,13 @@ fork 关系下上游仓库打 tag 也会触发下游 workflow，没有这个守�
 | `api.github.com/repos/...` | ❌ 403 `Invalid input.` |
 | `releases.atom` | ❌ 403 |
 
-其它镜像也没解决：`gh-proxy.com` 404、`ghproxy.net` 连不通、`gh.llkk.cc` 522。
+其它镜像同样帮不上 API：`gh-proxy.com`、`ghproxy.net` 代理**文件路径**都正常
+（实测 200 + `PK` 文件头），但换成 `api.github.com` 路径一律失败；`gh.llkk.cc` 522。
 `ghproxy.cfd` 返回 200 但内容是伪装成镜像的盗版视频站——**探测镜像时必须校验
 响应内容，不能只看状态码**。
+
+镜像可用性并非一成不变：早期测试时 `gh-proxy.com` 返回 404、`ghproxy.net` 连不通，
+后续复测都恢复了。所以结论是「**永远不要依赖单一镜像**」，而不是给某个镜像定性。
 
 **方案**：发版时把检查更新所需的字段写成 `latest.json`，作为 Release 附件上传
 （`.github/scripts/generate_release_manifest.py`）。客户端直连 API 失败后读：
@@ -2050,4 +2054,22 @@ https://<首个镜像前缀>https://github.com/<owner>/<repo>/releases/latest/do
 - 单一镜像随时可能失效，`DOWNLOAD_SOURCES` 必须保留多个源 + 直连兜底；
   历史上 `gh-proxy.com`、`ghproxy.net`、`ghfast.top` 都出现过临时不可用
 - 「尚无 Release」是确定结论而非网络故障，不应触发镜像回退
+
+#### 11.16.4 合并上游后别被上游 tag 拉低版本号
+
+上游打的是**轻量标签**（`git cat-file -t v1.2.2` → `commit`），合并后这些 tag 也进入
+本仓库。`git describe --tags --abbrev=0` 按**拓扑距离**选最近的 tag，与标签格式无关；
+`versionBase` 的正则 `\d+\.\d+\.\d+(\.\d+)?` 对 `1.2.2` 和 `1.3.1.4` 都匹配，
+因此它**不会**帮我们挡住上游标签。实测本次合并后 `describe` 仍选中 `v1.3.1.4`
+（13 个提交），因为本 fork 的 tag 本来就更近；但若某次合并了大量上游提交，
+上游 tag 完全可能反超。
+
+发版链路有保护：`release.yml` 把 `github.ref_name` 注入 `NEWBV_VERSION_BASE`，
+打的 tag 是什么版本号就是什么，不看 `describe`。风险在**本地构建**（CI 之外的
+手动打包会把版本号印错）。所以合并上游后顺手确认一次：
+
+```bash
+git describe --tags --abbrev=0   # 期望是本 fork 的 v1.3.x
+git describe --tags --long       # 看距离；若上游 tag 更近，给合并点补打本 fork tag
+```
 
