@@ -73,23 +73,15 @@ class GithubApiTest {
     }
 
     // ── 备用镜像通道 ────────────────────────────────────────
+    // buildDownloadUrls / downloadSourceLabel / isApkLike 的行为已由
+    // GithubApiDownloadSourceTest 覆盖，这里只补检查更新链路的差异点。
 
     @Test
-    fun `toMirrorUrl prefixes github url`() {
+    fun `buildDownloadUrls produces distinct mirrors`() {
         val original = "https://github.com/${GithubApi.OWNER}/${GithubApi.REPO}/releases/download/v1.0.0/a.apk"
 
-        val mirrored = GithubApi.toMirrorUrl(original)
-
-        assertThat(mirrored).isEqualTo("https://ghfast.top/$original")
-    }
-
-    @Test
-    fun `toMirrorUrl is idempotent`() {
-        val original = "https://github.com/${GithubApi.OWNER}/${GithubApi.REPO}/releases/download/v1.0.0/a.apk"
-        val once = GithubApi.toMirrorUrl(original)
-
-        // 重试路径上会再次转换，重复加前缀会拼出无效地址
-        assertThat(GithubApi.toMirrorUrl(once)).isEqualTo(once)
+        // 重复的前缀会让同一个源被尝试多次，白白拖长失败耗时
+        assertThat(buildDownloadUrls(original)).containsNoDuplicates()
     }
 
     @Test
