@@ -1820,13 +1820,59 @@ BVTheme(themeMode = ThemeMode.Dark, density = ..., surfaceColor = Color.Black) {
 | 播放进度条 | 可跳过片段按分类染色标识（常显条与交互条都有） |
 | 自定义快捷键 | `toggle_sponsor_block` |
 
-#### 11.15.1 接口要点
+#### 11.15.1 接口要点与多节点回退
 
-- 服务端 `https://bsbsb.top/api/skipSegments`，必带 `origin` 与 `x-ext-version` 请求头
+**2026-12 起服务方已迁移**：旧服务端 `bsbsb.top` 停服（返回 404），社区改为
+**多节点部署**，由 [BilibiliSponsorBlock/plugin](https://github.com/BilibiliSponsorBlock/plugin)
+维护，节点列表在 `https://nkbe.top/bilisponsorblock/servers.v4.json`。
+新版服务端**不再强制** `origin` / `x-ext-version` 请求头，但带上无害，保留。
+
+接口本身与上游 SponsorBlock 兼容：
+
+- 查询：`GET /api/skipSegments?videoID=<BVID>&cid=<CID>&categories=["sponsor"]`
+  （参数式；插件的 `/api/skipSegments/<hash>` 路径式是隐私模式，不适用）
 - `videoID` 用 **BVID**（`aid.toBv()` 转换），可选 `cid` 只取该分 P 的片段
 - `categories` 是 **JSON 数组字符串**（`["sponsor"]`），不是逗号分隔
 - 无数据可能返回 `404` 也可能返回 `200 []`，两种都按「无片段」处理
 - 只处理 `actionType == "skip"`；`mute`（静音）、`full`（整段视频）不在跳过语义内
+- `/api/ready` 可做健康检查（返回 `OK`）
+
+**回退语义（与更新包下载不同，别照搬）**：
+
+| 链路 | 「无数据」怎么处理 |
+|---|---|
+| 检查更新 | 失败才回退镜像；「尚无 Release」不触发回退 |
+| SponsorBlock | 失败才回退；**404 / 空数组视为有效结论直接返回** |
+
+各节点共享同一份社区数据，「这条视频没有标注」没必要再问下一个节点。
+只有网络错误（含超时）与非 404 错误码才切换节点，全部失败才抛 `IOException`
+（ViewModel 靠它区分「请求失败」与「确实没有标注」，决定是否显示重试提示）。
+
+**节点必须实测，不能只看 `servers.v4.json`。** 2026-12-11 用一条已知有 sponsor
+标注的视频（`BV1KNxk6cEKi`）逐节点实测 13 个官方节点：
+
+| 结果 | 节点 |
+|---|---|
+| ✅ 200 + 真实数据 | `bsb.prts.cc`（主）、`120-25-171-215.sslip.io`（CN）、`bsb.nkbe.top`、`bsb.mugendaimewtype.com`、`bsb.nekoha149.dpdns.org`、`bsb.yqu.moe` |
+| ❌ 404（数据未同步） | `bsb.moemc.eu.org` |
+| ❌ 200 + 空数组（数据未同步） | `bili.vps-hz2-ali.wzjer.com` |
+| ❌ 连接不通 | `bsb.0doo.dev` |
+
+**「健康检查正常但数据未同步」的节点是最危险的**：它们的 404 会被协议语义
+解读为「确实没有标注」，回退到它就把「节点没同步」变成「这条视频没有广告」，
+用户看到的是功能失效而不是报错。所以 `DEFAULT_BASE_URLS` 只收录实测有数据的节点，
+并由 `default base urls exclude nodes known to serve stale or no data` 单测守护——
+换节点时先实测再改列表。
+
+**其它约束**：
+
+- 单节点请求设 8 秒 `callTimeout`：节点「连得上但不给数据」时默认读超时 10 秒，
+  多节点回退会把等待放大成几十秒
+- `CancellationException` 必须 re-throw：播放页销毁后不能继续尝试剩余节点
+- 各镜像返回的 JSON **字段顺序可能不同**（实测某些节点把 `actionType` 与
+  `category` 换位），解析必须依赖字段名而非位置
+- 不动态拉取 `servers.v4.json`：播放路径上多一次往返，且配置文件本身也可能不可达；
+  节点失效时随版本发布更新
 
 #### 11.15.2 跳过判定放在纯 JVM 模块
 

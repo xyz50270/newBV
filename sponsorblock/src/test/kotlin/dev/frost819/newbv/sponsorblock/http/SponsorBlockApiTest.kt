@@ -10,6 +10,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.jupiter.api.Test
+import java.io.IOException
 
 /**
  * [SponsorBlockApi] 的单元测试。
@@ -18,6 +19,11 @@ import org.junit.jupiter.api.Test
  * 不依赖真实网络。
  */
 class SponsorBlockApiTest {
+    private companion object {
+        /** 单节点构造用的固定地址，避免默认多节点列表干扰 URL 断言。 */
+        const val TEST_BASE_URL = "https://bsb.test/api/"
+    }
+
     private class CapturingInterceptor(
         private val body: String,
         private val code: Int = 200,
@@ -43,7 +49,8 @@ class SponsorBlockApiTest {
     ): Pair<SponsorBlockApi, CapturingInterceptor> {
         val interceptor = CapturingInterceptor(body, code)
         val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
-        return SponsorBlockApi(client) to interceptor
+        // 显式固定单节点：默认构造会带一整串回退节点，虽被拦截器挡住但语义不清晰
+        return SponsorBlockApi(client, baseUrl = TEST_BASE_URL) to interceptor
     }
 
     @Test
@@ -315,5 +322,186 @@ class SponsorBlockApiTest {
 
         assertThat(segments.map { it.uuid }).containsExactly("ok")
         assertThat(errors).hasSize(1)
+    }
+
+    // ── 多节点回退 ──────────────────────────────────────────
+
+    /** 按 host 依次返回预设响应的拦截器，用于验证节点回退顺序。 */
+    private class RoutedInterceptor(
+        private val routes: Map<String, Pair<Int, String>>,
+    ) : Interceptor {
+        val hosts = mutableListOf<String>()
+
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val host = chain.request().url.host
+            hosts += host
+            val (code, body) = routes[host] ?: (500 to "no route")
+            return Response
+                .Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(code)
+                .message("routed")
+                .body(body.toResponseBody(null))
+                .build()
+        }
+    }
+
+    @Test
+    fun `getSkipSegments falls back to next node when primary fails`() =
+        runTest {
+            val body =
+                """
+                [{"cid":"1","category":"sponsor","actionType":"skip","segment":[1,2],"UUID":"ok"}]
+                """.trimIndent()
+            val interceptor =
+                RoutedInterceptor(
+                    mapOf(
+                        "primary.test" to (503 to "unavailable"),
+                        "mirror.test" to (200 to body),
+                    ),
+                )
+            val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+            val api =
+                SponsorBlockApi(
+                    client = client,
+                    baseUrls = listOf("https://primary.test/api/", "https://mirror.test/api/"),
+                )
+
+            val segments = api.getSkipSegments(bvid = "BV1bY4y1v7Mb")
+
+            // 主节点 503 属于节点故障，应换镜像；顺序必须是从主到备
+            assertThat(interceptor.hosts).containsExactly("primary.test", "mirror.test").inOrder()
+            assertThat(segments.map { it.uuid }).containsExactly("ok")
+        }
+
+    @Test
+    fun `getSkipSegments does not try other nodes when first returns no data`() =
+        runTest {
+            // 404 是「这条视频确实没有标注」的有效结论，各节点共享同一份数据，
+            // 换节点再问一遍纯属浪费请求
+            val interceptor =
+                RoutedInterceptor(
+                    mapOf(
+                        "primary.test" to (404 to "not found"),
+                        "mirror.test" to (200 to "[]"),
+                    ),
+                )
+            val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+            val api =
+                SponsorBlockApi(
+                    client = client,
+                    baseUrls = listOf("https://primary.test/api/", "https://mirror.test/api/"),
+                )
+
+            val segments = api.getSkipSegments(bvid = "BV1bY4y1v7Mb")
+
+            assertThat(segments).isEmpty()
+            assertThat(interceptor.hosts).containsExactly("primary.test")
+        }
+
+    @Test
+    fun `getSkipSegments throws IOException when every node fails`() =
+        runTest {
+            val interceptor =
+                RoutedInterceptor(
+                    mapOf(
+                        "primary.test" to (503 to "down"),
+                        "mirror.test" to (502 to "down"),
+                    ),
+                )
+            val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+            val api =
+                SponsorBlockApi(
+                    client = client,
+                    baseUrls = listOf("https://primary.test/api/", "https://mirror.test/api/"),
+                )
+
+            // 上抛 IOException，让 ViewModel 能区分「请求失败」与「确实没有标注」
+            val error =
+                runCatching { api.getSkipSegments(bvid = "BV1bY4y1v7Mb") }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(IOException::class.java)
+            assertThat(interceptor.hosts).hasSize(2)
+        }
+
+    @Test
+    fun `getSkipSegments rethrows cancellation instead of trying remaining nodes`() =
+        runTest {
+            // 播放页被销毁时协程被取消。若把 CancellationException 当成节点故障吞掉，
+            // 客户端会继续尝试剩余节点，每个都要等满超时，白白拖住取消流程。
+            val interceptor =
+                object : Interceptor {
+                    val hosts = mutableListOf<String>()
+
+                    override fun intercept(chain: Interceptor.Chain): Response {
+                        hosts += chain.request().url.host
+                        throw kotlinx.coroutines.CancellationException("页面已关闭")
+                    }
+                }
+            val client = OkHttpClient.Builder().addInterceptor(interceptor).build()
+            val api =
+                SponsorBlockApi(
+                    client = client,
+                    baseUrls = listOf("https://a.test/api/", "https://b.test/api/", "https://c.test/api/"),
+                )
+
+            val error =
+                runCatching { api.getSkipSegments(bvid = "BV1bY4y1v7Mb") }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(kotlinx.coroutines.CancellationException::class.java)
+            // 只有第一个节点被访问即中断，不再继续回退
+            assertThat(interceptor.hosts).hasSize(1)
+        }
+
+    @Test
+    fun `default base urls put primary first and include fallbacks`() {
+        assertThat(SponsorBlockApi.DEFAULT_BASE_URLS.first())
+            .isEqualTo(SponsorBlockApi.PRIMARY_BASE_URL)
+        // 单一节点下线在城市网络里很常见，必须保留多个备用
+        assertThat(SponsorBlockApi.DEFAULT_BASE_URLS.size).isAtLeast(3)
+        assertThat(SponsorBlockApi.DEFAULT_BASE_URLS).containsNoDuplicates()
+        // 全部节点都是 HTTPS 根地址且以 / 结尾，拼接路径时不会丢掉分隔符
+        assertThat(SponsorBlockApi.DEFAULT_BASE_URLS.all { it.startsWith("https://") && it.endsWith("/") })
+            .isTrue()
+    }
+
+    @Test
+    fun `default base urls exclude nodes known to serve stale or no data`() {
+        // 回归：2026-12-11 实测这几个官方节点「健康检查正常但数据未同步」——
+        // moemc 对已知有标注的视频返回 404、wzjer 返回空数组、0doo 连接不通。
+        // 回退到它们会把「节点没同步」误判成「这条视频没有广告」并静默返回空，
+        // 用户看到的是功能失效而不是报错，比多一个节点更糟。
+        val staleHosts =
+            listOf(
+                "bsb.moemc.eu.org",
+                "bili.vps-hz2-ali.wzjer.com",
+                "bsb.0doo.dev",
+            )
+
+        for (host in staleHosts) {
+            assertThat(SponsorBlockApi.DEFAULT_BASE_URLS.any { it.contains(host) }).isFalse()
+        }
+    }
+
+    @Test
+    fun `parseSegments tolerates reordered json fields across mirrors`() {
+        // 实测某些镜像返回的字段顺序不同（actionType 与 category 换位），
+        // 解析必须靠字段名而不是位置
+        val (api, _) = apiWith("[]")
+
+        val segments =
+            api.parseSegments(
+                body =
+                    """
+                    [{"UUID":"reordered","actionType":"skip","category":"sponsor","cid":"1",
+                      "segment":[3,4],"videoDuration":100,"votes":0}]
+                    """.trimIndent(),
+                requestedCid = 1L,
+            )
+
+        assertThat(segments).hasSize(1)
+        assertThat(segments[0].uuid).isEqualTo("reordered")
+        assertThat(segments[0].category).isEqualTo(SponsorCategory.Sponsor)
     }
 }

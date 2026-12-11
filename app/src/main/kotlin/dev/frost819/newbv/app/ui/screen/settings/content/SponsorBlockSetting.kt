@@ -30,7 +30,8 @@ import dev.frost819.newbv.sponsorblock.entity.SponsorCategory
 /**
  * 广告片段跳过设置页（SponsorBlock）。
  *
- * 数据来自社区标注服务 <https://bsbsb.top>：开启后播放时自动跳过推广等片段。
+ * 数据来自 BilibiliSponsorBlock 社区标注服务（多节点部署，主节点 `bsb.prts.cc`）：
+ * 开启后播放时自动跳过推广等片段。
  * 独立成分类（而不是并入播放设置）是因为该功能需要联网、且片段类型较多，
  * 埋在长列表底部难以发现。
  */
@@ -86,8 +87,8 @@ fun SponsorBlockSetting(modifier: Modifier = Modifier) {
         Text(
             modifier = Modifier.padding(top = 4.dp),
             text =
-                "数据来源：社区标注服务 bsbsb.top，与浏览器扩展 BilibiliSponsorBlock 数据同步；" +
-                    "标注由用户众包提交，可能不准确。",
+                "数据来源：BilibiliSponsorBlock 社区标注服务（多节点部署，主节点 bsb.prts.cc），" +
+                    "与浏览器扩展数据同步；标注由用户众包提交，可能不准确。",
             style = MaterialTheme.typography.bodyMedium,
         )
     }
